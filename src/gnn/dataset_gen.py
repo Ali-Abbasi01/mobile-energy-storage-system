@@ -15,11 +15,13 @@ def generate_gnn_dataset(
     num_samples,
     num_failed_lines,
     num_mes,
-    data_dir='../../data/raw',
+    buses_file,
+    lines_file,
+    mes_file,
     output_dir='../../data/processed'
 ):
     """
-    Generates a dataset for GNN training by solving Stage 3 under random fault scenarios.
+    Generates a dataset for GNN training by solving Stage 3 under random fault scenarios for ieee33 system.
     
     Args:
         num_samples (int): Number of scenarios to generate.
@@ -31,14 +33,14 @@ def generate_gnn_dataset(
     
     print(f"Generating {num_samples} samples with {num_failed_lines} faults and {num_mes} MES units...")
     
-    # 1. Load Static Grid Data
-    if not os.path.exists(data_dir):
-        # Fallback absolute path if relative fails
-        data_dir = os.path.join(os.path.dirname(__file__), '../../data/raw')
+    # # 1. Load Static Grid Data
+    # if not os.path.exists(data_dir):
+    #     # Fallback absolute path if relative fails
+    #     data_dir = os.path.join(os.path.dirname(__file__), '../../data/raw')
 
-    buses_df = pd.read_csv(os.path.join(data_dir, 'ieee33_bus.csv')).set_index('ID')
-    lines_df = pd.read_csv(os.path.join(data_dir, 'ieee33_line.csv')).set_index('ID')
-    mes_df = pd.read_csv(os.path.join(data_dir, 'MES.csv')).set_index('ID')
+    buses_df = pd.read_csv(buses_file).set_index('ID')
+    lines_df = pd.read_csv(lines_file).set_index('ID')
+    mes_df = pd.read_csv(mes_file).set_index('ID') 
     
     buses = buses_df.index.tolist()
     lines = lines_df.index.tolist()
@@ -78,7 +80,7 @@ def generate_gnn_dataset(
         gen_info = {1: {'P_max': 10.0, 'Q_max': 10.0}} # MW
         
         # 5. MES Availability
-        mes_avail = list(mes_df.index[:num_mes]) # First 'num_mes' units
+        mes_avail = mes_df.sample(n=num_mes).index.tolist()
 
         # --- B. Solve Optimization (Label Generation) ---
         
@@ -89,7 +91,9 @@ def generate_gnn_dataset(
             voll_dict=voll,
             mes_avail=mes_avail,
             failed_lines=failed_lines,
-            data_dir=data_dir
+            buses_file=buses_file,
+            lines_file=lines_file,
+            mes_file=mes_file
         )
         
         if results['status'] != 'Optimal':
@@ -105,34 +109,18 @@ def generate_gnn_dataset(
                 load_p[b],
                 load_q[b],
                 voll[b] / 1000.0, # Normalize VoLL
-                1.0 if b == 1 else 0.0 # Generator Flag
             ])
         x = torch.tensor(x_features, dtype=torch.float)
-        
-        # Edge Index & Edge Attributes
-        # We include ALL lines (even failed ones) in the graph structure.
-        # Edge Attr: [Resistance, Reactance, Capacity, Is_Failed]
-        edge_index = []
-        edge_attr = []
-        
+
+        # Create initial edge features (1.0 = Intact, 0.0 = Failed)
+        # We wrap the status in a list [status] so the tensor has shape [num_lines, 1]
+        line_features = []
         for l in lines:
-            src = lines_df.loc[l, 'Sending_Bus'] - 1 # 0-indexed for PyTorch
-            dst = lines_df.loc[l, 'Receiving_Bus'] - 1
-            
-            r = lines_df.loc[l, 'Resistance']
-            x_react = lines_df.loc[l, 'Reactance']
-            cap = lines_df.loc[l, 'Flow_Limit']
-            is_failed = 1.0 if l in failed_lines else 0.0
-            
-            # Add undirected edge (u -> v and v -> u)
-            edge_index.append([src, dst])
-            edge_attr.append([r, x_react, cap, is_failed])
-            
-            edge_index.append([dst, src])
-            edge_attr.append([r, x_react, cap, is_failed])
-            
-        edge_index = torch.tensor(edge_index, dtype=torch.long).t().contiguous()
-        edge_attr = torch.tensor(edge_attr, dtype=torch.float)
+            status = 0.0 if l in failed_lines else 1.0
+            line_features.append([status])
+
+        line_attr = torch.tensor(line_features, dtype=torch.float)
+
         
         # --- D. Targets (Y) ---
         
@@ -157,15 +145,13 @@ def generate_gnn_dataset(
         for l in lines:
             status = results['line_status'][l]
             line_status_target.append(status) # u->v
-            line_status_target.append(status) # v->u
         line_status_target = torch.tensor(line_status_target, dtype=torch.float)
         
         # Pack into Data Object
         # We use a simple dict for now, can be converted to PyG Data later
         data_sample = {
-            'x': x,
-            'edge_index': edge_index,
-            'edge_attr': edge_attr,
+            'x_bus': x,
+            'x_line': line_attr,
             'y_mes': mes_loc_target,
             'y_shed': load_shed_target,
             'y_line': line_status_target

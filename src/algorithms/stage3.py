@@ -5,25 +5,29 @@ import numpy as np
 import os
 
 def solve_stage3_reconfiguration(
+    buses_file,
+    lines_file,
+    mes_file,
     generator_info,
     load_p_dict,
     load_q_dict,
     voll_dict,
     mes_avail,
-    failed_lines,
-    data_dir='../../data/raw'
+    failed_lines
 ):
     """
     Solves Stage 3: Reconfiguration in Response to Updates.
     
     Args:
+        buses_file (str): Path to the buses CSV file (e.g., 'ieee33_bus.csv').
+        lines_file (str): Path to the lines CSV file (e.g., 'ieee33_line.csv').
+        mes_file (str): Path to the MES CSV file (e.g., 'MES.csv').
         generator_info (dict): {bus_id: {'P_max': float, 'Q_max': float}}
         load_p_dict (dict): {bus_id: active_load_MW}
         load_q_dict (dict): {bus_id: reactive_load_MVar}
         voll_dict (dict): {bus_id: value_of_lost_load_per_MW}
         mes_avail (list): List of MES IDs available to be placed.
         failed_lines (list): List of Line IDs that are destroyed/faulted.
-        data_dir (str): Path to raw CSV files.
         
     Returns:
         dict: Results including objective value, MES locations, line statuses, and load shedding statuses.
@@ -32,18 +36,15 @@ def solve_stage3_reconfiguration(
     # ==========================================
     # 1. Load System Data
     # ==========================================
-    if not os.path.exists(data_dir):
-        data_dir = os.path.join(os.getcwd(), 'data', 'raw')
-        
-    buses_df = pd.read_csv(os.path.join(data_dir, 'ieee33_bus.csv')).set_index('ID')
-    lines_df = pd.read_csv(os.path.join(data_dir, 'ieee33_line.csv')).set_index('ID')
-    mes_df = pd.read_csv(os.path.join(data_dir, 'MES.csv')).set_index('ID')
+    buses_df = pd.read_csv(buses_file).set_index('ID')
+    lines_df = pd.read_csv(lines_file).set_index('ID')
+    mes_df = pd.read_csv(mes_file).set_index('ID')
 
     buses = buses_df.index.tolist()
     lines = lines_df.index.tolist()
     
     # Big-M value for voltage constraint relaxations
-    M = 10.0 
+    M = 10.0
     
     # ==========================================
     # 2. Initialize Model
@@ -54,7 +55,6 @@ def solve_stage3_reconfiguration(
     # ==========================================
     # 3. Define Variables
     # ==========================================
-    
     # --- Grid Variables ---
     v_sq = m.addVars(buses, lb=0, name="v_sq")
     f_p = m.addVars(lines, lb=-GRB.INFINITY, name="f_p")
@@ -72,7 +72,7 @@ def solve_stage3_reconfiguration(
     sigma_d = m.addVars(buses, vtype=GRB.BINARY, name="sigma_d")
     
     # --- MES Variables ---
-    # MES Placement (Binary)
+    # MES Placement
     u_kb = m.addVars(mes_avail, buses, vtype=GRB.BINARY, name="u_kb")
     
     # MES Discharge Power
@@ -82,14 +82,13 @@ def solve_stage3_reconfiguration(
     # ==========================================
     # 4. Constraints
     # ==========================================
-    
-    # --- A. Generator & Voltage Limits (Eq 6e - 6g) ---
+    # --- A. Generator & Voltage Limits (Eq 6i - 6k) ---
     for b in buses:
-        # Voltage bounds (Eq 6g)
+        # Voltage bounds (Eq 6k)
         m.addConstr(v_sq[b] >= buses_df.loc[b, 'V_min']**2)
         m.addConstr(v_sq[b] <= buses_df.loc[b, 'V_max']**2)
         
-        # Generator bounds (Eq 6e, 6f)
+        # Generator bounds (Eq 6i, 6j)
         if b in generator_info:
             m.addConstr(p_gen[b] <= generator_info[b]['P_max'])
             m.addConstr(q_gen[b] <= generator_info[b]['Q_max'])
@@ -119,15 +118,15 @@ def solve_stage3_reconfiguration(
         # (6b) Current definition (SOCP relaxation)
         m.addQConstr(f_p[l]**2 + f_q[l]**2 <= v_sq[i] * l_sq[l])
         
-        # (6h) Sending end apparent power limit, tied to line status
-        m.addQConstr(f_p[l]**2 + f_q[l]**2 <= (s_max**2) * sigma_l[l])
+        # (6c) Sending end apparent power limit, tied to line status
+        m.addQConstr(f_p[l]**2 + f_q[l]**2 <= (s_max * sigma_l[l])**2)
         
-        # (6i) Receiving end apparent power limit, tied to line status
+        # (6d) Receiving end apparent power limit, tied to line status
         lhs_p = f_p[l] - r * l_sq[l]
         lhs_q = f_q[l] - x * l_sq[l]
-        m.addQConstr(lhs_p**2 + lhs_q**2 <= (s_max**2) * sigma_l[l])
+        m.addQConstr(lhs_p**2 + lhs_q**2 <= (s_max * sigma_l[l])**2)
 
-    # --- C. Nodal Balance (Eq 6j - 6k) ---
+    # --- C. Nodal Balance (Eq 6e - 6h) ---
     incoming_line = {b: [] for b in buses}
     outgoing_lines = {b: [] for b in buses}
     for l in lines:
@@ -161,7 +160,7 @@ def solve_stage3_reconfiguration(
         P_max = mes_df.loc[k, 'Power_Rating_MW']
         K_factor = np.tan(np.arccos(mes_df.loc[k, 'Power_Factor']))
         
-        # Each MES unit can be placed at most once in the network
+        # (7b) Each MES unit can be placed at most once in the network
         m.addConstr(gp.quicksum(u_kb[k, b] for b in buses) <= 1)
         
         for b in buses:
@@ -171,10 +170,6 @@ def solve_stage3_reconfiguration(
             # (7c) Reactive capability limits
             m.addConstr(q_dis[k, b] <= K_factor * p_dis[k, b])
             m.addConstr(q_dis[k, b] >= -K_factor * p_dis[k, b])
-            
-    # (7b) Max MES units per bus (Assuming limit of 1 per bus for simplicity)
-    for b in buses:
-        m.addConstr(gp.quicksum(u_kb[k, b] for k in mes_avail) <= 1)
 
     # ==========================================
     # 5. Objective Function (Eq 5)

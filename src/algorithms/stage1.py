@@ -5,19 +5,23 @@ import numpy as np
 import os
 
 def solve_stage1_placement(
+    buses_file,
+    lines_file,
+    mes_file,
     generator_info, 
     load_p_profile, 
-    load_q_profile,
-    data_dir='../../data/raw'
+    load_q_profile
 ):
     """
     Solves Stage 1: Optimal MES Placement & schedule.
     
     Args:
+        buses_file (str): Path to the buses CSV file (e.g., 'ieee33_bus.csv').
+        lines_file (str): Path to the lines CSV file (e.g., 'ieee33_line.csv').
+        mes_file (str): Path to the MES CSV file (e.g., 'MES0.csv').
         generator_info (dict): {bus_id: {'P_max': float, 'Q_max': float, 'cost': [float] * T}}
         load_p_profile (pd.DataFrame): Index=Time, Columns=BusID. Active Load (MW/p.u.).
         load_q_profile (pd.DataFrame): Index=Time, Columns=BusID. Reactive Load (MVar/p.u.).
-        data_dir (str): Path to raw CSV files.
         
     Returns:
         dict: {
@@ -30,13 +34,9 @@ def solve_stage1_placement(
     # ==========================================
     # 1. Load Data
     # ==========================================
-    
-    if not os.path.exists(data_dir):
-        data_dir = os.path.join(os.getcwd(), 'data', 'raw')
-        
-    buses_df = pd.read_csv(os.path.join(data_dir, 'ieee33_bus.csv')).set_index('ID')
-    lines_df = pd.read_csv(os.path.join(data_dir, 'ieee33_line.csv')).set_index('ID')
-    mes_df = pd.read_csv(os.path.join(data_dir, 'MES.csv')).set_index('ID')
+    buses_df = pd.read_csv(buses_file).set_index('ID')
+    lines_df = pd.read_csv(lines_file).set_index('ID')
+    mes_df = pd.read_csv(mes_file).set_index('ID')
 
     # Constants & Sets
     T = len(load_p_profile)
@@ -51,10 +51,12 @@ def solve_stage1_placement(
     m = gp.Model("Stage1_MES_Placement")
     m.setParam('OutputFlag', 1)
     
+    # --- NEW: Set the MIP Gap to 0.5% ---
+    m.setParam('MIPGap', 0.005)
+    
     # ==========================================
     # 3. Define Variables
     # ==========================================
-    
     # --- Grid Variables (per time t) ---
     # Voltage Squared (v_sq)
     v_sq = m.addVars(buses, time_steps, lb=0, name="v_sq")
@@ -88,7 +90,6 @@ def solve_stage1_placement(
     # ==========================================
     # 4. Constraints
     # ==========================================
-    
     # --- A. Generator Limits ---
     for b in buses:
         if b in generator_info:
@@ -198,7 +199,12 @@ def solve_stage1_placement(
             total_ch = gp.quicksum(p_ch[k, b, t] for b in buses)
             total_dis = gp.quicksum(p_dis[k, b, t] for b in buses)
             
-            if t > 0:
+            if t == 0:
+                m.addConstr(
+                    e[k, t] == 0.5 * E_max + (total_ch - total_dis),
+                    name=f"EDyn_{k}_{t}"
+                )
+            else:
                 m.addConstr(
                     e[k, t] == e[k, t-1] + (total_ch - total_dis),
                     name=f"EDyn_{k}_{t}"
@@ -266,10 +272,13 @@ def solve_stage1_placement(
                 'energy': e_sched
             }
             
+        p_gen_vals = {k: v.X for k, v in p_gen.items()}
+        
         return {
             'mes_locations': mes_locs,
             'schedules': schedules,
-            'objective_value': m.objVal
+            'objective_value': m.objVal,
+            'p_gen_bt': p_gen_vals
         }
     else:
         print("Optimization failed or infeasible.")

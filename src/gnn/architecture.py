@@ -1,206 +1,141 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.nn import GATConv, global_mean_pool
+from torch_geometric.utils import scatter
 
-class ResilienceGNN(nn.Module):
-    def __init__(self, num_node_features, num_edge_features, hidden_dim=64, heads=4):
+class EdgeUpdatingLayer(nn.Module):
+    def __init__(self, hidden_dim):
         """
-        GNN Architecture for Power Grid Resilience.
+        A single layer of the Message Passing Neural Network where BOTH 
+        edges and nodes are updated sequentially.
+        """
+        super(EdgeUpdatingLayer, self).__init__()
+        
+        # Edge Update MLP: Takes [Node_Src, Node_Dst, Edge_Attr] -> New Edge_Attr
+        self.edge_mlp = nn.Sequential(
+            nn.Linear(3 * hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
+        
+        # Node Update MLP: Takes [Node_Attr, Aggregated_Edge_Messages] -> New Node_Attr
+        self.node_mlp = nn.Sequential(
+            nn.Linear(2 * hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
+
+    def forward(self, x, edge_index, edge_attr):
+        src, dst = edge_index
+        
+        # -----------------------------------------
+        # 1. Update Edges
+        # -----------------------------------------
+        # Concatenate source bus, destination bus, and current line state
+        edge_inputs = torch.cat([x[src], x[dst], edge_attr], dim=-1)
+        
+        # Calculate new edge embedding (with a residual connection)
+        updated_edge_attr = edge_attr + self.edge_mlp(edge_inputs)
+        
+        # -----------------------------------------
+        # 2. Aggregate Messages
+        # -----------------------------------------
+        # Buses sum up the newly updated embeddings of all connected lines
+        # 'scatter' routes the edge features to the destination nodes
+        messages = scatter(updated_edge_attr, dst, dim=0, dim_size=x.size(0), reduce='sum')
+        
+        # -----------------------------------------
+        # 3. Update Nodes
+        # -----------------------------------------
+        # Concatenate current bus state with aggregated messages
+        node_inputs = torch.cat([x, messages], dim=-1)
+        
+        # Calculate new node embedding (with a residual connection)
+        updated_x = x + self.node_mlp(node_inputs)
+        
+        return updated_x, updated_edge_attr
+
+
+class MESResilienceMPNN(nn.Module):
+    def __init__(self, num_node_features=4, num_edge_features=1, hidden_dim=64, num_layers=3):
+        """
+        Full Encoder-Processor-Decoder Architecture for Stage 3 Reconfiguration.
         
         Args:
-            num_node_features (int): Input features per node (P, Q, VoLL, IsGen).
-            num_edge_features (int): Input features per edge (R, X, Cap, Failed).
-            hidden_dim (int): Hidden dimension size.
-            heads (int): Number of attention heads for GAT layers.
+            num_node_features: 4 (P, Q, VoLL, Is_Gen)
+            num_edge_features: e.g., 1 (Damaged Status) or more if including R/X
+            hidden_dim: Size of the hidden embeddings
+            num_layers: Number of message passing iterations
         """
-        super(ResilienceGNN, self).__init__()
+        super(MESResilienceMPNN, self).__init__()
         
-        # ---------------------------
-        # 1. Shared Encoder (Feature Extraction)
-        # ---------------------------
-        # We use Graph Attention Networks (GAT) to capture grid topology
-        self.conv1 = GATConv(num_node_features, hidden_dim, heads=heads, edge_dim=num_edge_features)
-        self.conv2 = GATConv(hidden_dim * heads, hidden_dim, heads=heads, edge_dim=num_edge_features)
-        self.conv3 = GATConv(hidden_dim * heads, hidden_dim, heads=1, edge_dim=num_edge_features)
+        # --- PHASE A: Encoders ---
+        # Scale physical inputs into mathematical embeddings
+        self.node_encoder = nn.Sequential(
+            nn.Linear(num_node_features, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
         
-        self.bn1 = nn.BatchNorm1d(hidden_dim * heads)
-        self.bn2 = nn.BatchNorm1d(hidden_dim * heads)
+        self.edge_encoder = nn.Sequential(
+            nn.Linear(num_edge_features, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
         
-        # ---------------------------
-        # 2. Task-Specific Decoders (Heads)
-        # ---------------------------
+        # --- PHASE B: Processor (MPNN Layers) ---
+        # Co-evolve buses and lines over multiple hops
+        self.mpnn_layers = nn.ModuleList([
+            EdgeUpdatingLayer(hidden_dim) for _ in range(num_layers)
+        ])
         
-        # A. MES Location Head (Node Classification)
-        # Predicts "score" for each node. We will apply Softmax over nodes later.
+        # --- PHASE C: Decoders (Multi-Task Heads) ---
+        
+        # 1. MES Placement (Node Classification)
         self.mes_head = nn.Sequential(
             nn.Linear(hidden_dim, 32),
             nn.ReLU(),
-            nn.Linear(32, 1) # Single score per node
+            nn.Linear(32, 1) # Raw logits (use BCEWithLogitsLoss during training)
         )
         
-        # B. Load Shedding Head (Node Regression)
-        # Predicts fraction of load served (0.0 to 1.0)
+        # 2. Load Shedding (Node Regression)
         self.shed_head = nn.Sequential(
             nn.Linear(hidden_dim, 32),
             nn.ReLU(),
             nn.Linear(32, 1),
-            nn.Sigmoid() # Constrain output to [0, 1]
+            nn.Sigmoid() # Constrains output to [0, 1] fraction of load served
         )
         
-        # C. Line Switching Head (Edge Classification)
-        # Takes embeddings of two nodes (u, v) + edge attr -> Predicts Open/Closed
-        self.edge_mlp = nn.Sequential(
-            nn.Linear(2 * hidden_dim + num_edge_features, 64),
+        # 3. Line Status (Edge Classification)
+        self.line_head = nn.Sequential(
+            nn.Linear(hidden_dim, 32),
             nn.ReLU(),
-            nn.Linear(64, 1),
-            nn.Sigmoid() # Probability of line being CLOSED (Active)
+            nn.Linear(32, 1) # Raw logits for Open/Closed (use BCEWithLogitsLoss)
         )
 
-    def forward(self, x, edge_index, edge_attr, batch=None):
+    def forward(self, data):
         """
-        Forward pass of the model.
+        Expects a PyTorch Geometric Data object with:
+        x, edge_index, edge_attr
         """
-        # --- Encoder ---
-        x = self.conv1(x, edge_index, edge_attr)
-        x = F.elu(self.bn1(x))
+        x, edge_index, edge_attr = data.x, data.edge_index, data.edge_attr
         
-        x = self.conv2(x, edge_index, edge_attr)
-        x = F.elu(self.bn2(x))
+        # 1. Encode
+        x = self.node_encoder(x)
+        edge_attr = self.edge_encoder(edge_attr)
         
-        x = self.conv3(x, edge_index, edge_attr)
-        # x shape: [Num_Nodes, hidden_dim]
+        # 2. Process (Message Passing)
+        for layer in self.mpnn_layers:
+            x, edge_attr = layer(x, edge_index, edge_attr)
+            
+        # 3. Decode
+        # Squeeze removes the trailing dimension (e.g., turns [33, 1] into [33])
+        out_mes = self.mes_head(x).squeeze(-1)
+        out_shed = self.shed_head(x).squeeze(-1)
         
-        # --- Decoders ---
+        # Notice we use the FINAL edge_attr for line classification, not just nodes!
+        out_line = self.line_head(edge_attr).squeeze(-1)
         
-        # 1. MES Prediction (Score per node)
-        mes_scores = self.mes_head(x).squeeze()
-        
-        # 2. Shedding Prediction (Fraction per node)
-        shed_fractions = self.shed_head(x).squeeze()
-        
-        # 3. Line Status Prediction (Score per edge)
-        # We need to construct edge features by combining source node, target node, and raw edge attr
-        src, dst = edge_index
-        
-        # Embeddings for source and destination nodes
-        x_src = x[src]
-        x_dst = x[dst]
-        
-        # Concatenate: [Node_u, Node_v, Edge_Features]
-        edge_input = torch.cat([x_src, x_dst, edge_attr], dim=1)
-        
-        # Predict status
-        line_status = self.edge_mlp(edge_input).squeeze()
-        
-        return mes_scores, shed_fractions, line_status
-
-    # ==========================================
-    # Training Methods
-    # ==========================================
-
-    def train_supervised(self, loader, optimizer, device='cpu'):
-        """
-        Phase 1: Supervised Training using MSE/BCE Loss against Gurobi labels.
-        """
-        self.train()
-        total_loss = 0
-        
-        # Define Loss Functions
-        criterion_mes = nn.CrossEntropyLoss() # For classification (Where is the MES?)
-        criterion_shed = nn.MSELoss()         # For regression (How much load?)
-        criterion_line = nn.BCELoss()         # For binary class (Open/Closed?)
-        
-        for data in loader:
-            data = data.to(device)
-            optimizer.zero_grad()
-            
-            # Forward Pass
-            out_mes, out_shed, out_line = self(data.x, data.edge_index, data.edge_attr, data.batch)
-            
-            # --- Calculate Losses ---
-            
-            # 1. MES Loss
-            # We treat MES placement as a classification problem over nodes in a graph.
-            # We need to reshape outputs to [Batch_Size, Num_Nodes_Per_Graph] if possible,
-            # or simply use BCEWithLogits if treating as "probability per node".
-            # For simplicity here: BCE with the target binary mask.
-            loss_mes = F.binary_cross_entropy_with_logits(out_mes, data.y_mes)
-            
-            # 2. Shedding Loss
-            loss_shed = criterion_shed(out_shed, data.y_shed)
-            
-            # 3. Line Loss
-            loss_line = criterion_line(out_line, data.y_line)
-            
-            # Total Loss (Weighted sum)
-            loss = loss_mes + loss_shed + loss_line
-            
-            loss.backward()
-            optimizer.step()
-            
-            total_loss += loss.item()
-            
-        return total_loss / len(loader)
-
-    def train_unsupervised(self, loader, optimizer, physics_loss_fn, device='cpu'):
-        """
-        Phase 2: Unsupervised / Physics-Informed Tuning.
-        
-        Args:
-            physics_loss_fn: A custom function that takes (preds, data) and calculates 
-                             Cost of Lost Load + Constraint Violations.
-        """
-        self.train()
-        total_loss = 0
-        
-        for data in loader:
-            data = data.to(device)
-            optimizer.zero_grad()
-            
-            # Forward Pass
-            out_mes, out_shed, out_line = self(data.x, data.edge_index, data.edge_attr, data.batch)
-            
-            # Pack predictions into a dict for the physics loss function
-            preds = {
-                'mes': out_mes,   # Raw scores
-                'shed': out_shed, # Fractions [0,1]
-                'line': out_line  # Probabilities [0,1]
-            }
-            
-            # Calculate Physics Loss (No Ground Truth Labels used here!)
-            # This function calculates: Objective(Preds) + Penalty(Constraints(Preds))
-            loss = physics_loss_fn(preds, data)
-            
-            loss.backward()
-            optimizer.step()
-            
-            total_loss += loss.item()
-            
-        return total_loss / len(loader)
-
-    def test(self, loader, device='cpu'):
-        """
-        Evaluates the model on a test set.
-        """
-        self.eval()
-        total_mse_shed = 0
-        correct_lines = 0
-        total_lines = 0
-        
-        with torch.no_grad():
-            for data in loader:
-                data = data.to(device)
-                out_mes, out_shed, out_line = self(data.x, data.edge_index, data.edge_attr, data.batch)
-                
-                # Metrics
-                total_mse_shed += F.mse_loss(out_shed, data.y_shed, reduction='sum').item()
-                
-                pred_lines = (out_line > 0.5).float()
-                correct_lines += (pred_lines == data.y_line).sum().item()
-                total_lines += data.y_line.numel()
-                
-        return {
-            'mse_shed': total_mse_shed / len(loader.dataset),
-            'acc_line': correct_lines / total_lines
-        }
+        return out_mes, out_shed, out_line
